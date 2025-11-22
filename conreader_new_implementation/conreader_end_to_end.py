@@ -224,28 +224,78 @@ class ConReaderModel(nn.Module):
 
     def forward(self, input_ids, attention_mask, tokenizer: RobertaTokenizerFast, segment_idx=0, definitions: List[Tuple[str,str]] = None, clause_type: Optional[str] = None):
         last_hidden, cls = self.forward_lcr(input_ids, attention_mask, segment_index=segment_idx)
-        if definitions is None or len(definitions)==0:
+        # cls: (B, H)
+        B, L, H = last_hidden.size()  # last_hidden: (B, L, H)
+
+        # Encode definitions (if any)
+        if definitions is None or len(definitions) == 0:
             def_reps = torch.zeros((0, self.config.hidden_size), device=self.device)
         else:
-            def_reps = self.encode_definitions(definitions, tokenizer)
-        hy = self.retrieve_similar_clause(cls.squeeze(0), clause_type=clause_type)
-        B, L, H = last_hidden.size()
+            def_reps = self.encode_definitions(definitions, tokenizer)  # may be (N_defs, H)
+
+        # Retrieve hy (may be vector of size 2H or zeros)
+        hy = self.retrieve_similar_clause(cls, clause_type=clause_type)  # keep interface: handle hy below
+
+        # Build relation_list as list of tensors with shape (B, H)
         relation_list = []
-        relation_list.append(cls.squeeze(0))
-        if def_reps.size(0) > 0:
-            relation_list.append(def_reps.mean(dim=0))
-        if hy is not None and hy.numel() > 0:
-            relation_list.append(self.hy_proj(hy))
-        rel_tensor = torch.zeros((self.reserved_slots, H), device=self.device)
-        for i, r in enumerate(relation_list[:self.reserved_slots]):
-            rel_tensor[i] = r
-        seq = torch.cat([last_hidden.transpose(0,1), rel_tensor.unsqueeze(1)], dim=0)  # (L+R, B, H)
+
+        # 1) cls per example (already shape (B, H))
+        if cls.dim() == 1:
+            cls_b = cls.unsqueeze(0).expand(B, -1)  # unlikely, but safe
+        else:
+            cls_b = cls  # (B, H)
+        relation_list.append(cls_b)
+
+        # 2) averaged definition reps -> (H,) -> expand to (B, H)
+        if def_reps is not None and def_reps.numel() > 0:
+        # def_reps: (N_defs, H) -> average to (H,)
+            avg_def = def_reps.mean(dim=0)  # (H,)
+            avg_def_b = avg_def.unsqueeze(0).expand(B, -1)  # (B, H)
+            relation_list.append(avg_def_b)
+
+        # 3) hy handling: hy might be 1D (2H) or already batched (rare). Ensure we project and make (B, H)
+        if hy is not None and isinstance(hy, torch.Tensor) and hy.numel() > 0:
+        # If hy is 1D (2H), expand to (B, 2H) then project to (B, H)
+            if hy.dim() == 1:
+                hy_exp = hy.unsqueeze(0).expand(B, -1).to(self.device)  # (B, 2H)
+            elif hy.dim() == 2 and hy.size(0) == B:
+                hy_exp = hy.to(self.device)  # already (B, 2H)
+            else:
+                # fallback: flatten and expand
+                hy_exp = hy.view(-1).unsqueeze(0).expand(B, -1).to(self.device)
+            hy_proj_b = self.hy_proj(hy_exp)  # (B, H)
+            relation_list.append(hy_proj_b)
+
+        # Build rel_tensor with shape (reserved_slots, B, H) and fill first R slots
+        R = self.reserved_slots
+        rel_tensor = torch.zeros((R, B, H), device=self.device)
+        for i, r in enumerate(relation_list[:R]):
+        # r must be (B, H) - ensure that
+            if r.dim() == 1:
+                r = r.unsqueeze(0).expand(B, -1)
+            elif r.dim() == 2 and r.size(0) != B:
+                r = r.unsqueeze(0).expand(B, -1)
+            rel_tensor[i] = r.to(self.device)
+
+        # Prepare sequence for transformer: last_hidden.transpose(0,1) -> (L, B, H)
+        token_seq = last_hidden.transpose(0, 1)  # (L, B, H)
+        # Concatenate relation tokens along sequence dimension -> (L+R, B, H)
+        seq = torch.cat([token_seq, rel_tensor], dim=0)
+
+        # Pass through fusion transformer (expects (seq_len, batch, H))
         fused = self.fusion(seq)  # (L+R, B, H)
-        fused = fused.transpose(0,1)  # (B, L+R, H)
-        token_fused = fused[:, :L, :]
-        start_logits = self.start_proj(token_fused).squeeze(-1)
-        end_logits = self.end_proj(token_fused).squeeze(-1)
+
+        # Back to (B, L+R, H)
+        fused = fused.transpose(0, 1)  # (B, L+R, H)
+
+        # Use only token positions for start/end prediction
+        token_fused = fused[:, :L, :]  # (B, L, H)
+
+        start_logits = self.start_proj(token_fused).squeeze(-1)  # (B, L)
+        end_logits = self.end_proj(token_fused).squeeze(-1)      # (B, L)
+
         return start_logits, end_logits, cls, hy, def_reps
+
 
 # ---------------- Simple def extractor ----------------
 def extract_definitions_from_text(text: str) -> List[Tuple[str,str]]:

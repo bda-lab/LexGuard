@@ -1,0 +1,76 @@
+import ollama
+import json
+from tqdm import tqdm
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+def analyze_clause_pair(clause_pair, clause_type, model_name):
+    """Analyzes a single pair of clauses using the Ollama client."""
+    c1, c2 = clause_pair
+    prompt = f"""
+You are a legal compliance analyst.
+Compare the following two clauses of type "{clause_type}" from two contracts.
+Respond COMPLIANT, PARTIALLY COMPLIANT, or NON-COMPLIANT.
+If not compliant, briefly explain why.
+
+Clause from Document 1:
+{c1}
+
+Clause from Document 2:
+{c2}
+"""
+    try:
+        response = ollama.generate(model=model_name, prompt=prompt)
+        analysis = response['response'].strip()
+
+        if "COMPLIANT" not in analysis.upper():
+            return {
+                "doc1_clause": c1,
+                "doc2_clause": c2,
+                "analysis": analysis
+            }
+    except Exception as e:
+        print(f"Error analyzing a clause pair: {e}")
+    return None
+
+
+def compare_clauses(doc1, doc2, model_name="smollm2:135m", max_workers=1):
+    """
+    Compare same-type clauses between two documents in parallel.
+    """
+    results = {}
+    common_clause_types = set(doc1.keys()) & set(doc2.keys())
+
+    print(f"\n⚖️ Comparing {len(common_clause_types)} common clause types between documents...\n")
+
+    for clause_type in tqdm(sorted(common_clause_types), desc="Clause Types", ncols=100):
+        c1s, c2s = doc1[clause_type], doc2[clause_type]
+        clause_pairs = [(c1, c2) for c1 in c1s for c2 in c2s]
+        
+        clause_results = []
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            # Create a future for each clause pair analysis
+            futures = [executor.submit(analyze_clause_pair, pair, clause_type, model_name) for pair in clause_pairs]
+            
+            # Process futures as they complete
+            for future in tqdm(as_completed(futures), total=len(futures), desc=f"Comparing {clause_type}", ncols=100, leave=False):
+                result = future.result()
+                if result:
+                    clause_results.append(result)
+
+        if clause_results:
+            results[clause_type] = clause_results
+
+    print("\n✅ Clause comparison complete.\n")
+    return results
+
+def save_compliance_report(results, out_file="compliance_report.json"): 
+    """Save results to JSON file.""" 
+    with open(out_file, "w", encoding="utf-8") as f: 
+        json.dump(results, f, indent=2) 
+        print(f"✅ Compliance report saved to {out_file}")
+
+# Example Usage (assuming you have your doc1 and doc2 data)
+# doc1 = {"Termination": ["Clause A..."], ...}
+# doc2 = {"Termination": ["Clause B..."], ...}
+# compliance_results = compare_clauses_fast(doc1, doc2)
+# save_compliance_report(compliance_results)
